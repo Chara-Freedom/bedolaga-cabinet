@@ -260,3 +260,120 @@ describe('напоминания о заявках на вывод', () => {
     expect(toggle().disabled).toBe(false);
   });
 });
+
+/**
+ * Вывод средств. При выключенном выводе его поля отключены и в запрос не
+ * попадают: иначе значение вне границ сервера, введённое до выключения,
+ * отклоняло весь запрос (422), хотя кнопка «Сохранить» была доступна.
+ */
+describe('вывод средств', () => {
+  const MIN_AMOUNT = /Мин\. сумма вывода/;
+  const COOLDOWN = /Кулдаун между выводами/;
+  const REQUISITES = /Текст для поля реквизитов/;
+  const FIELD_KEYS = new Map<RegExp, keyof PartnerSettingsUpdate>([
+    [MIN_AMOUNT, 'withdrawal_min_amount_kopeks'],
+    [COOLDOWN, 'withdrawal_cooldown_days'],
+    [REQUISITES, 'withdrawal_requisites_text'],
+  ]);
+  const WITHDRAWAL_KEYS = [...FIELD_KEYS.values()];
+
+  const toggle = () => screen.getByLabelText(/Вывод средств включён/) as HTMLInputElement;
+  const field = (label: RegExp) => screen.getByLabelText(label) as HTMLInputElement;
+  const saveButton = () => screen.getByRole('button', { name: 'Сохранить' }) as HTMLButtonElement;
+
+  async function renderWithWithdrawal(enabled: boolean) {
+    state.payload = { ...state.payload, withdrawal_enabled: enabled };
+    await renderPage();
+    await waitFor(() => expect(toggle().checked).toBe(enabled));
+  }
+
+  function type(label: RegExp, value: string) {
+    fireEvent.change(field(label), { target: { value } });
+  }
+
+  async function save(): Promise<PartnerSettingsUpdate> {
+    fireEvent.click(saveButton());
+    await waitFor(() => expect(state.updates).toHaveLength(1));
+    return state.updates[0];
+  }
+
+  it('включение отправляет флаг и поля вывода', async () => {
+    await renderWithWithdrawal(false);
+    fireEvent.click(toggle());
+    type(MIN_AMOUNT, '50000');
+    type(COOLDOWN, '7');
+    type(REQUISITES, 'Карта или СБП');
+
+    expect(await save()).toMatchObject({
+      withdrawal_enabled: true,
+      withdrawal_min_amount_kopeks: 50000,
+      withdrawal_cooldown_days: 7,
+      withdrawal_requisites_text: 'Карта или СБП',
+    });
+  });
+
+  it('выключение отправляет только флаг — поля вывода на сервере остаются прежними', async () => {
+    await renderWithWithdrawal(true);
+    fireEvent.click(toggle());
+
+    const update = await save();
+    expect(update.withdrawal_enabled).toBe(false);
+    for (const key of WITHDRAWAL_KEYS) expect(update).not.toHaveProperty(key);
+  });
+
+  it('при выключенном выводе остальные настройки сохраняются', async () => {
+    await renderWithWithdrawal(false);
+    fireEvent.click(screen.getByLabelText(/Раздел партнёрки виден в кабинете/));
+
+    const update = await save();
+    expect(update).toMatchObject({ withdrawal_enabled: false, partner_section_visible: false });
+    for (const key of WITHDRAWAL_KEYS) expect(update).not.toHaveProperty(key);
+  });
+
+  it.each([
+    [MIN_AMOUNT, '0'],
+    [MIN_AMOUNT, '100000000'],
+    [COOLDOWN, '0'],
+    [COOLDOWN, '365'],
+  ])('граница %s = %s сохраняется', async (label, value) => {
+    await renderWithWithdrawal(true);
+    type(label, value);
+
+    expect(saveButton().disabled).toBe(false);
+    expect(await save()).toHaveProperty(String(FIELD_KEYS.get(label)), Number(value));
+  });
+
+  it.each([
+    [MIN_AMOUNT, '-1'],
+    [MIN_AMOUNT, '100000001'],
+    [MIN_AMOUNT, ''],
+    [COOLDOWN, '-1'],
+    [COOLDOWN, '366'],
+    [COOLDOWN, ''],
+  ])('при включённом выводе %s = «%s» не отправляется', async (label, value) => {
+    await renderWithWithdrawal(true);
+    type(label, value);
+
+    expect(saveButton().disabled).toBe(true);
+    fireEvent.click(saveButton());
+    expect(state.updates).toHaveLength(0);
+  });
+
+  it.each([
+    [COOLDOWN, '366'],
+    [COOLDOWN, '-1'],
+    [MIN_AMOUNT, '100000001'],
+    [MIN_AMOUNT, '-1'],
+  ])('недопустимое %s = %s перед выключением на сервер не уходит', async (label, value) => {
+    await renderWithWithdrawal(true);
+    type(label, value);
+    expect(saveButton().disabled).toBe(true);
+
+    fireEvent.click(toggle());
+    expect(saveButton().disabled).toBe(false);
+
+    const update = await save();
+    expect(update.withdrawal_enabled).toBe(false);
+    for (const key of WITHDRAWAL_KEYS) expect(update).not.toHaveProperty(key);
+  });
+});
